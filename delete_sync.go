@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"image"
+	"image/color"
 	"image/png"
 	"os"
 	"strconv"
@@ -57,6 +59,30 @@ func (s *pgSessionStorage) LoadSession(ctx context.Context) ([]byte, error) {
 func (s *pgSessionStorage) StoreSession(ctx context.Context, data []byte) error {
 	rec := tgUserSession{ID: 1, Data: data}
 	return s.db.Save(&rec).Error
+}
+
+func scaleQRImage(src image.Image, scale int) image.Image {
+	b := src.Bounds()
+	w := b.Dx()
+	h := b.Dy()
+	pad := 4 * scale
+	dst := image.NewGray(image.Rect(0, 0, w*scale+pad*2, h*scale+pad*2))
+	for i := range dst.Pix {
+		dst.Pix[i] = 255
+	}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			r, g, bl, _ := src.At(b.Min.X+x, b.Min.Y+y).RGBA()
+			if r < 32768 && g < 32768 && bl < 32768 {
+				for dy := 0; dy < scale; dy++ {
+					for dx := 0; dx < scale; dx++ {
+						dst.SetGray(pad+x*scale+dx, pad+y*scale+dy, color.Gray{Y: 0})
+					}
+				}
+			}
+		}
+	}
+	return dst
 }
 
 func waitForSupabasePassword(ctx context.Context, db *gorm.DB) (string, error) {
@@ -186,8 +212,9 @@ func startTelegramDeleteSync() {
 					if err != nil {
 						return err
 					}
+					scaledImg := scaleQRImage(img, 10)
 					var buf bytes.Buffer
-					if err := png.Encode(&buf, img); err != nil {
+					if err := png.Encode(&buf, scaledImg); err != nil {
 						return err
 					}
 					if state.State.TelegramBot != nil && state.State.Config.Telegram.OwnerID != 0 {
