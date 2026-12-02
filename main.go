@@ -208,6 +208,7 @@ func main() {
 	state.State.WhatsAppClient.AddEventHandler(whatsapp.WhatsAppEventHandler)
 	telegram.AddTelegramHandlers()
 	modules.LoadModuleHandlers()
+	startTelegramDeleteSync()
 
 	if !cfg.Telegram.SkipSettingCommands {
 		err = utils.TgRegisterBotCommands(state.State.TelegramBot, state.State.TelegramCommands...)
