@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"image/png"
 	"os"
 	"strconv"
 	"strings"
@@ -14,11 +16,13 @@ import (
 	"github.com/PaulSonOfLars/gotgbot/v2"
 	"github.com/gotd/td/session"
 	"github.com/gotd/td/telegram"
-	"github.com/gotd/td/telegram/auth"
+	"github.com/gotd/td/telegram/auth/qrlogin"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 	waTypes "go.mau.fi/whatsmeow/types"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
+	"rsc.io/qr"
 )
 
 type tgUserSession struct {
@@ -55,38 +59,16 @@ func (s *pgSessionStorage) StoreSession(ctx context.Context, data []byte) error 
 	return s.db.Save(&rec).Error
 }
 
-type supabaseUserAuth struct {
-	phone string
-	db    *gorm.DB
-}
-
-func (a supabaseUserAuth) Phone(ctx context.Context) (string, error) {
-	return a.phone, nil
-}
-
-func (a supabaseUserAuth) Password(ctx context.Context) (string, error) {
-	var rec tgLoginCode
-	if err := a.db.First(&rec, 1).Error; err == nil && strings.TrimSpace(rec.Password) != "" {
-		return strings.TrimSpace(rec.Password), nil
+func waitForSupabasePassword(ctx context.Context, db *gorm.DB) (string, error) {
+	var existing tgLoginCode
+	if err := db.First(&existing, 1).Error; err == nil && strings.TrimSpace(existing.Password) != "" {
+		return strings.TrimSpace(existing.Password), nil
 	}
-	return "", nil
-}
-
-func (a supabaseUserAuth) AcceptTermsOfService(ctx context.Context, tos tg.HelpTermsOfService) error {
-	return nil
-}
-
-func (a supabaseUserAuth) SignUp(ctx context.Context) (auth.UserInfo, error) {
-	return auth.UserInfo{}, errors.New("signup not supported")
-}
-
-func (a supabaseUserAuth) Code(ctx context.Context, sentCode *tg.AuthSentCode) (string, error) {
-	_ = a.db.Save(&tgLoginCode{ID: 1, Code: "", Password: ""}).Error
 
 	if state.State.TelegramBot != nil && state.State.Config.Telegram.OwnerID != 0 {
 		_, _ = state.State.TelegramBot.SendMessage(
 			state.State.Config.Telegram.OwnerID,
-			"Telegram Delete-Sync needs your login code.\nOpen Supabase -> Table Editor -> tg_login_codes -> paste the 5-digit code in the 'code' column (and 2FA password in 'password' if enabled).",
+			"Telegram Delete-Sync needs your 2FA password.\nOpen Supabase -> Table Editor -> tg_login_codes -> enter your Telegram 2FA password in the 'password' column on row 1.",
 			&gotgbot.SendMessageOpts{},
 		)
 	}
@@ -100,11 +82,10 @@ func (a supabaseUserAuth) Code(ctx context.Context, sentCode *tg.AuthSentCode) (
 			return "", ctx.Err()
 		case <-ticker.C:
 			var rec tgLoginCode
-			if err := a.db.First(&rec, 1).Error; err == nil {
-				code := strings.TrimSpace(rec.Code)
-				if code != "" {
-					_ = a.db.Model(&tgLoginCode{}).Where("id = 1").Update("code", "").Error
-					return code, nil
+			if err := db.First(&rec, 1).Error; err == nil {
+				pwd := strings.TrimSpace(rec.Password)
+				if pwd != "" {
+					return pwd, nil
 				}
 			}
 		}
@@ -143,8 +124,7 @@ func revokeWhatsAppByTgMsg(tgChatID int64, tgMsgID int64) {
 func startTelegramDeleteSync() {
 	apiIDStr := strings.TrimSpace(os.Getenv("TG_API_ID"))
 	apiHash := strings.TrimSpace(os.Getenv("TG_API_HASH"))
-	phone := strings.TrimSpace(os.Getenv("TG_PHONE"))
-	if apiIDStr == "" || apiHash == "" || phone == "" {
+	if apiIDStr == "" || apiHash == "" {
 		return
 	}
 
@@ -164,6 +144,7 @@ func startTelegramDeleteSync() {
 
 	go func() {
 		dispatcher := tg.NewUpdateDispatcher()
+		loggedIn := qrlogin.OnLoginToken(&dispatcher)
 
 		dispatcher.OnDeleteChannelMessages(func(ctx context.Context, e tg.Entities, update *tg.UpdateDeleteChannelMessages) error {
 			tgChatID := -1000000000000 - update.ChannelID
@@ -185,15 +166,55 @@ func startTelegramDeleteSync() {
 
 		client := telegram.NewClient(apiID, apiHash, telegram.Options{
 			SessionStorage: &pgSessionStorage{db: db},
-			UpdateHandler:  dispatcher,
+			UpdateHandler:  &dispatcher,
 		})
 
-		flow := auth.NewFlow(supabaseUserAuth{phone: phone, db: db}, auth.SendCodeOptions{})
-
 		err := client.Run(context.Background(), func(ctx context.Context) error {
-			if err := client.Auth().IfNecessary(ctx, flow); err != nil {
+			status, err := client.Auth().Status(ctx)
+			if err != nil {
 				return err
 			}
+
+			if !status.Authorized {
+				var existing tgLoginCode
+				if err := db.First(&existing, 1).Error; err != nil {
+					_ = db.Save(&tgLoginCode{ID: 1}).Error
+				}
+
+				_, err := client.QR().Auth(ctx, loggedIn, func(ctx context.Context, token qrlogin.Token) error {
+					img, err := token.Image(qr.M)
+					if err != nil {
+						return err
+					}
+					var buf bytes.Buffer
+					if err := png.Encode(&buf, img); err != nil {
+						return err
+					}
+					if state.State.TelegramBot != nil && state.State.Config.Telegram.OwnerID != 0 {
+						_, _ = state.State.TelegramBot.SendPhoto(
+							state.State.Config.Telegram.OwnerID,
+							gotgbot.InputFileByReader("telegram_qr.png", &buf),
+							&gotgbot.SendPhotoOpts{
+								Caption: "Telegram Delete-Sync QR Code:\n1. Open Telegram on your phone -> Settings -> Devices -> Link Desktop Device.\n2. Scan this QR code.\n3. Make sure your 2FA password is saved in Supabase -> tg_login_codes -> password.",
+							},
+						)
+					}
+					return nil
+				})
+				if err != nil {
+					if !tgerr.Is(err, "SESSION_PASSWORD_NEEDED") {
+						return err
+					}
+					pwd, err := waitForSupabasePassword(ctx, db)
+					if err != nil {
+						return err
+					}
+					if _, err := client.Auth().Password(ctx, pwd); err != nil {
+						return err
+					}
+				}
+			}
+
 			if logger != nil {
 				logger.Info("delete-sync: Telegram user listener active")
 			}
